@@ -1,0 +1,7 @@
+solution,cache,timing
+vcf2db,cold,4.369644364
+vcf2db,cold,3.791198597
+vcf2db,cold,4.181913421
+vcf2db,warm,2.720574929
+vcf2db,warm,2.886877738
+vcf2db,warm,2.779142081
