@@ -111,7 +111,7 @@ AND v.pos BETWEEN 41000000 AND 42000000;
 db.variants.aggregate([
   {
     $match: {
-      "CHROM": "5",
+      "CHROM": "17",
       "POS": { $gte: 41000000, $lte: 42000000 }
     }
   },
