@@ -38,12 +38,33 @@ REFERENCE = "vcf2db"
 # They are applied identically to every system, reference included.
 # ---------------------------------------------------------------------------
 
-# vcf-miner queries that return raw documents use the VCF field names.
-VCF_MINER_RENAMES = {"CHROM": "chromosome", "POS": "position", "REF": "ref", "ALT": "alt"}
+# Output column names differ between systems (vcf-miner raw documents use the
+# VCF field names; some SQL queries keep the native column names).
+COLUMN_RENAMES = {"CHROM": "chromosome", "POS": "position", "REF": "ref", "ALT": "alt",
+                  "chr": "chromosome", "pos": "position", "start": "position"}
 
 # Numbers are compared by value: e.g. AF is stored as text '0.0010' in vcf2db
 # and cutevariant, but parsed to 0.001 by vcf-miner.
-NUMERIC_COLUMNS = {"position", "af"}
+NUMERIC_COLUMNS = {"position", "af", "variant_count", "allele_count", "avg_quality", "total_variants",
+                   "variants_with_annotations", "total_annotation_records"}
+
+# Genotypes are compared as zygosity: vcf2db stores HOM_REF/HET/HOM_ALT,
+# cutevariant 0/0, 0/1, 1/1 and VCFdbR the phased raw GT (0|1, 1|0, ...).
+GENOTYPES = {"0/0": "HOM_REF", "0|0": "HOM_REF", "0/1": "HET", "0|1": "HET", "1|0": "HET",
+             "1/1": "HOM_ALT", "1|1": "HOM_ALT"}
+
+# Aggregated lists of distinct values are compared as sets: vcf2db joins them
+# sorted with ', ', SQLite's GROUP_CONCAT unsorted with ','.
+SET_COLUMNS = {"observed_alts"}
+
+
+def vcf_miner_samples_to_rows(doc):
+    """query4: vcf-miner returns one document per variant with sample lists."""
+    for key, genotype in (("ref_samples", "HOM_REF"), ("het_samples", "HET"), ("hom_samples", "HOM_ALT")):
+        for sample in doc[key]:
+            yield {"sample_name": sample, "chromosome": doc["chromosome"], "position": doc["position"],
+                   "alt": doc["alt"], "genotype_hr": genotype}
+
 
 QUERIES = {
     "query1": {"columns": ["chromosome", "position", "ref", "alt"]},
@@ -59,6 +80,16 @@ QUERIES = {
         # the other systems keep it in a single row.
         "split": {"consequence": "&"},
     },
+    "query4": {
+        "columns": ["sample_name", "chromosome", "position", "alt", "genotype_hr"],
+        "reshape": {"vcf-miner": vcf_miner_samples_to_rows},
+    },
+    # Only the multi-allelic sites are compared: vcf2db also returns quality and alt_count.
+    "query5": {"columns": ["chromosome", "position", "ref"]},
+    "query6": {"columns": ["gene_name", "chromosome", "variant_count", "allele_count", "avg_quality",
+                           "observed_alts"]},
+    "query7": {"columns": ["chromosome", "total_variants", "variants_with_annotations",
+                           "total_annotation_records", "avg_quality"]},
 }
 
 
@@ -67,18 +98,25 @@ def normalize_value(column, value):
         return ""
     if column in NUMERIC_COLUMNS:
         return f"{float(value):.10g}"
+    if column == "genotype_hr":
+        return GENOTYPES.get(str(value).strip(), str(value).strip())
+    if column in SET_COLUMNS:
+        return ",".join(sorted({v.strip() for v in str(value).split(",")}))
     return str(value).strip()
 
 
-def load_rows(path, system):
-    if path.suffix == ".jsonl":
-        with open(path) as f:
-            rows = [json.loads(line) for line in f if line.strip()]
-        if system == "vcf-miner":
-            rows = [{VCF_MINER_RENAMES.get(k, k): v for k, v in row.items()} for row in rows]
-        return rows
+def load_rows(path, reshape=None):
     with open(path, newline="") as f:
-        return list(csv.DictReader(f))
+        if path.suffix == ".jsonl":
+            rows = (json.loads(line) for line in f if line.strip())
+        else:
+            rows = csv.DictReader(f)
+        for row in rows:
+            # vcf-miner $group results keep the grouping keys in a nested _id
+            if isinstance(row.get("_id"), dict):
+                row = {**row.pop("_id"), **row}
+            row = {COLUMN_RENAMES.get(k, k): v for k, v in row.items()}
+            yield from (reshape(row) if reshape else [row])
 
 
 def canonical(rows, columns, split):
@@ -207,16 +245,18 @@ def compare(args):
         if ref_path is None:
             print(f"{query}: no {REFERENCE} results, skipping")
             continue
-        ref_rows = load_rows(ref_path, REFERENCE)
         print(query)
+        ref_cache = {}
         for system in SYSTEMS:
             path = result_file(args.out_dir, query, system)
             if system == REFERENCE or path is None:
                 continue
             columns = config.get("columns_by_system", {}).get(system, config["columns"])
             split = {c: s for c, s in config.get("split", {}).items() if c in columns}
-            ref = canonical(ref_rows, columns, split)
-            other = canonical(load_rows(path, system), columns, split)
+            if tuple(columns) not in ref_cache:
+                ref_cache[tuple(columns)] = canonical(load_rows(ref_path), columns, split)
+            ref = ref_cache[tuple(columns)]
+            other = canonical(load_rows(path, config.get("reshape", {}).get(system)), columns, split)
             only_ref, only_other = ref - other, other - ref
             match = not only_ref and not only_other
             print(f"  {system:15} {sum(other.values()):>8} rows vs {sum(ref.values())}  "
@@ -224,7 +264,8 @@ def compare(args):
                   + ("" if columns == config["columns"] else f"  (compared on {', '.join(columns)})"))
             for label, diff in ((f"only in {REFERENCE}", only_ref), (f"only in {system}", only_other)):
                 for row, n in list(diff.items())[:3]:
-                    print(f"      {label}: {row} x{n}")
+                    text = str(row)
+                    print(f"      {label}: {text[:150] + '...' if len(text) > 150 else text} x{n}")
             summary.append([query, system, sum(other.values()), sum(ref.values()),
                             sum(only_ref.values()), sum(only_other.values()), match, ";".join(columns)])
 
